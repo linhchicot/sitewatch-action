@@ -1,5 +1,7 @@
 # SiteWatch Action
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Fail CI when a page returns the wrong status, loses expected text, or its
 content silently changes. Zero dependencies (Python stdlib), no account,
 no data leaves the runner except the request to your URL.
