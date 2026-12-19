@@ -1,0 +1,52 @@
+name: SiteWatch — status, expected text & content-change check
+description: Fail CI when a page returns the wrong status, loses expected text, or its content hash changes vs a baseline.
+author: linhchicot
+branding:
+  icon: eye
+  color: orange
+inputs:
+  url:
+    description: URL to check
+    required: true
+  expected-status:
+    description: Expected HTTP status code
+    default: "200"
+  expected-text:
+    description: Text that must appear in the response body (optional)
+    default: ""
+  baseline-hash:
+    description: SHA-256 of normalized content from a previous run; job fails when content changes (optional)
+    default: ""
+  ignore-pattern:
+    description: Regex removed before hashing, e.g. a timestamp or CSRF token (optional, single pattern)
+    default: ""
+outputs:
+  status:
+    description: HTTP status code received
+    value: ${{ steps.check.outputs.status }}
+  hash:
+    description: SHA-256 of normalized content — save it as your baseline-hash
+    value: ${{ steps.check.outputs.hash }}
+  changed:
+    description: "true when baseline-hash was given and content differs"
+    value: ${{ steps.check.outputs.changed }}
+  final-url:
+    description: Final URL after redirects
+    value: ${{ steps.check.outputs.final-url }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        SW_URL: ${{ inputs.url }}
+        SW_STATUS: ${{ inputs.expected-status }}
+        SW_TEXT: ${{ inputs.expected-text }}
+        SW_BASELINE: ${{ inputs.baseline-hash }}
+        SW_IGNORE: ${{ inputs.ignore-pattern }}
+      run: |
+        args=(--url "$SW_URL" --expected-status "$SW_STATUS")
+        [ -n "$SW_TEXT" ] && args+=(--expected-text "$SW_TEXT")
+        [ -n "$SW_BASELINE" ] && args+=(--baseline-hash "$SW_BASELINE")
+        [ -n "$SW_IGNORE" ] && args+=(--ignore-pattern "$SW_IGNORE")
+        python3 "$GITHUB_ACTION_PATH/check.py" "${args[@]}"
