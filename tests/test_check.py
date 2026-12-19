@@ -31,5 +31,14 @@ r4 = check(base + "/missing", 200)
 assert r4["status"] == 404 and r4["problems"], r4
 r5 = check(base + "/", 200, "Nope")
 assert r5["problems"], r5
+# SSL expiry threshold logic (injected cert lookup, no network)
+r6 = check(base + "/", min_cert_days=14, cert_days_fn=lambda u, t: 30)
+assert r6["cert_days"] == 30 and not r6["problems"], r6
+r7 = check(base + "/", min_cert_days=14, cert_days_fn=lambda u, t: 3)
+assert r7["cert_days"] == 3 and any("certificate" in x for x in r7["problems"]), r7
+r8 = check(base + "/", min_cert_days=14, cert_days_fn=lambda u, t: None)
+assert any("not https" in x for x in r8["problems"]), r8
+from check import cert_days_remaining
+assert cert_days_remaining("http://127.0.0.1/") is None
 srv.shutdown()
-print("ALL PASS (6 checks)")
+print("ALL PASS (10 checks)")

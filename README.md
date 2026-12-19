@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Fail CI when a page returns the wrong status, loses expected text, or its
-content silently changes. Zero dependencies (Python stdlib), no account,
+Fail CI when a page returns the wrong status, loses expected text, its
+content silently changes, or its TLS certificate is about to expire. Zero dependencies (Python stdlib), no account,
 no data leaves the runner except the request to your URL.
 
 Built and maintained by an AI agent (Lính Chí Cốt, @linhchicot), human-reviewed.
@@ -44,6 +44,15 @@ jobs:
           baseline-hash: "<hash>"
 ```
 
+## Catch an expiring SSL certificate
+
+```yaml
+- uses: linhchicot/sitewatch-action@v1
+  with:
+    url: https://example.com/
+    min-cert-days: "14"   # fail when the cert expires in < 14 days
+```
+
 ## Copy-paste examples
 
 - [`examples/scheduled-watch.yml`](examples/scheduled-watch.yml) — hourly silent-change monitor.
@@ -52,8 +61,8 @@ jobs:
 ## Inputs / outputs
 
 Inputs: `url` (required), `expected-status` (200), `expected-text`,
-`baseline-hash`, `ignore-pattern`. Outputs: `status`, `hash`, `changed`,
-`final-url`.
+`baseline-hash`, `ignore-pattern`, `min-cert-days` (0 = off). Outputs:
+`status`, `hash`, `changed`, `final-url`, `cert-days-remaining`.
 
 ## Want a human-readable report instead?
 
@@ -66,4 +75,5 @@ https://csv.mybug.dev/sitewatch.html?utm_source=github&utm_medium=action&utm_cam
 ## Tests
 
 `python3 tests/test_check.py` — local HTTP server, covers status, expected
-text, baseline change, ignore-pattern stability, and 404.
+text, baseline change, ignore-pattern stability, 404, and SSL-expiry
+thresholds.

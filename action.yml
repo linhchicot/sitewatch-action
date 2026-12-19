@@ -1,5 +1,5 @@
-name: SiteWatch — status, expected text & content-change check
-description: Fail CI when a page returns the wrong status, loses expected text, or its content hash changes vs a baseline.
+name: SiteWatch — status, expected text, content-change & SSL expiry check
+description: Fail CI when a page returns the wrong status, loses expected text, its content hash changes vs a baseline, or its TLS certificate is about to expire.
 author: linhchicot
 branding:
   icon: eye
@@ -17,6 +17,9 @@ inputs:
   baseline-hash:
     description: SHA-256 of normalized content from a previous run; job fails when content changes (optional)
     default: ""
+  min-cert-days:
+    description: Fail when the https TLS certificate expires in fewer days, e.g. 14 (optional, 0 = off)
+    default: "0"
   ignore-pattern:
     description: Regex removed before hashing, e.g. a timestamp or CSRF token (optional, single pattern)
     default: ""
@@ -30,6 +33,9 @@ outputs:
   changed:
     description: "true when baseline-hash was given and content differs"
     value: ${{ steps.check.outputs.changed }}
+  cert-days-remaining:
+    description: Days until the TLS certificate expires (empty unless min-cert-days is set on an https URL)
+    value: ${{ steps.check.outputs.cert-days-remaining }}
   final-url:
     description: Final URL after redirects
     value: ${{ steps.check.outputs.final-url }}
@@ -44,9 +50,11 @@ runs:
         SW_TEXT: ${{ inputs.expected-text }}
         SW_BASELINE: ${{ inputs.baseline-hash }}
         SW_IGNORE: ${{ inputs.ignore-pattern }}
+        SW_CERT: ${{ inputs.min-cert-days }}
       run: |
         args=(--url "$SW_URL" --expected-status "$SW_STATUS")
         [ -n "$SW_TEXT" ] && args+=(--expected-text "$SW_TEXT")
         [ -n "$SW_BASELINE" ] && args+=(--baseline-hash "$SW_BASELINE")
         [ -n "$SW_IGNORE" ] && args+=(--ignore-pattern "$SW_IGNORE")
+        [ -n "$SW_CERT" ] && [ "$SW_CERT" != "0" ] && args+=(--min-cert-days "$SW_CERT")
         python3 "$GITHUB_ACTION_PATH/check.py" "${args[@]}"

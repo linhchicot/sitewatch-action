@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Zero-dependency site check for GitHub Actions. Stdlib only."""
-import argparse, hashlib, os, re, sys, urllib.request, urllib.error
+import argparse, hashlib, os, re, socket, ssl, sys, urllib.request, urllib.error
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 def normalize(body: bytes, ignore_patterns):
     text = body.decode("utf-8", "replace")
@@ -8,7 +10,34 @@ def normalize(body: bytes, ignore_patterns):
         text = re.sub(pat, "", text)
     return re.sub(r"\s+", " ", text).strip()
 
-def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_patterns=(), timeout=20):
+def cert_days_remaining(url, timeout=20):
+    """Days until the TLS cert for an https URL expires; None for http."""
+    u = urlparse(url)
+    if u.scheme != "https" or not u.hostname:
+        return None
+    def fetch(ctx):
+        with socket.create_connection((u.hostname, u.port or 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=u.hostname) as tls:
+                return tls.getpeercert()["notAfter"]
+    try:
+        not_after = fetch(ssl.create_default_context())
+    except ssl.SSLCertVerificationError:
+        # Expired/self-signed cert: re-read unverified only to report days left.
+        ctx = ssl._create_unverified_context()
+        with socket.create_connection((u.hostname, u.port or 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=u.hostname) as tls:
+                der = tls.getpeercert(binary_form=True)
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der)); path = f.name
+        try:
+            not_after = ssl._ssl._test_decode_cert(path)["notAfter"]
+        finally:
+            os.unlink(path)
+    expires = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+    return (expires - datetime.now(timezone.utc)).days
+
+def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_patterns=(), timeout=20, min_cert_days=0, cert_days_fn=cert_days_remaining):
     req = urllib.request.Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "sitewatch-action/1.0 (+https://csv.mybug.dev/sitewatch.html)"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -30,7 +59,14 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
     changed = bool(baseline_hash) and digest != baseline_hash.strip().lower()
     if changed:
         problems.append(f"content changed: hash {digest} != baseline {baseline_hash}")
-    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "problems": problems}
+    cert_days = None
+    if min_cert_days > 0:
+        cert_days = cert_days_fn(url, timeout)
+        if cert_days is None:
+            problems.append("min-cert-days set but URL is not https")
+        elif cert_days < min_cert_days:
+            problems.append(f"TLS certificate expires in {cert_days} days (< {min_cert_days})")
+    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "cert_days": cert_days, "problems": problems}
 
 def main():
     p = argparse.ArgumentParser()
@@ -38,23 +74,25 @@ def main():
     p.add_argument("--expected-status", type=int, default=200)
     p.add_argument("--expected-text", default="")
     p.add_argument("--baseline-hash", default="")
+    p.add_argument("--min-cert-days", type=int, default=0,
+                   help="fail when the https TLS certificate expires in fewer days (0 = off)")
     p.add_argument("--ignore-pattern", action="append", default=[],
                    help="regex removed before hashing, e.g. a timestamp; repeatable")
     a = p.parse_args()
     try:
-        r = check(a.url, a.expected_status, a.expected_text, a.baseline_hash, a.ignore_pattern)
+        r = check(a.url, a.expected_status, a.expected_text, a.baseline_hash, a.ignore_pattern, min_cert_days=a.min_cert_days)
     except Exception as e:
         print(f"::error::sitewatch: request failed: {e}")
         return 1
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
-            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\n")
+            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
             f.write(f"### SiteWatch\n\n- URL: {a.url}\n- Status: {r['status']}\n- Content hash: `{r['hash']}`\n- Changed vs baseline: {r['changed']}\n")
-    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']}")
+    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']} cert_days={r['cert_days']}")
     for prob in r["problems"]:
         print(f"::error::sitewatch: {prob}")
     return 1 if r["problems"] else 0
