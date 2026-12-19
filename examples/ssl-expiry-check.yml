@@ -1,0 +1,20 @@
+# Fail CI before your TLS certificate expires.
+# Copy into .github/workflows/ in your repo and change the URL.
+# Runs weekly; min-cert-days: 14 fails the job when fewer than
+# 14 days remain, so you get warned while there is still time.
+name: SSL expiry check
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+jobs:
+  ssl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: linhchicot/sitewatch-action@v1
+        id: sitewatch
+        with:
+          url: https://example.com
+          min-cert-days: "14"
+      - name: Show days remaining
+        run: echo "Certificate days remaining: ${{ steps.sitewatch.outputs.cert-days-remaining }}"
