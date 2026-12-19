@@ -1,0 +1,18 @@
+# Copy to .github/workflows/sitewatch.yml in your repo.
+# Turns GitHub Actions into a free silent-change monitor: the job fails
+# (and GitHub emails you) when the page content changes.
+name: SiteWatch
+on:
+  schedule: [{ cron: "17 * * * *" }]  # hourly
+  workflow_dispatch: {}
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: linhchicot/sitewatch-action@v1
+        with:
+          url: https://example.com/pricing
+          # Run once without baseline-hash, copy the hash from the job
+          # summary, then pin it here:
+          baseline-hash: "<hash from the first run>"
+          ignore-pattern: "updated [0-9T:-]+"  # strip timestamps
