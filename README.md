@@ -44,6 +44,11 @@ jobs:
           baseline-hash: "<hash>"
 ```
 
+## Copy-paste examples
+
+- [`examples/scheduled-watch.yml`](examples/scheduled-watch.yml) — hourly silent-change monitor.
+- [`examples/pricing-text-check.yml`](examples/pricing-text-check.yml) — fail CI if a pricing page loses its price text.
+
 ## Inputs / outputs
 
 Inputs: `url` (required), `expected-status` (200), `expected-text`,
