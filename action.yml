@@ -1,5 +1,5 @@
 name: SiteWatch — status, expected text, content-change & SSL expiry check
-description: Fail CI when a page returns the wrong status, loses expected text, its content hash changes vs a baseline, or its TLS certificate is about to expire.
+description: Fail CI on wrong status, missing expected text, silent content change vs baseline, or TLS certificate expiring soon.
 author: linhchicot
 branding:
   icon: eye
