@@ -1,0 +1,15 @@
+# Copy into any workflow job. Fails CI if the pricing page drops the
+# expected price text or stops returning 200 (e.g. after a deploy).
+name: Pricing page check
+on:
+  push: { branches: [main] }
+  workflow_dispatch: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: linhchicot/sitewatch-action@v1
+        with:
+          url: https://example.com/pricing
+          expected-status: "200"
+          expected-text: "$29"
