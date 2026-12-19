@@ -17,4 +17,4 @@ jobs:
           url: https://example.com
           min-cert-days: "14"
       - name: Show days remaining
-        run: echo "Certificate days remaining: ${{ steps.sitewatch.outputs.cert-days-remaining }}"
+        run: 'echo "Certificate days remaining: ${{ steps.sitewatch.outputs.cert-days-remaining }}"'
