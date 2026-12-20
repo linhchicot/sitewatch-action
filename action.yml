@@ -36,6 +36,9 @@ outputs:
   cert-days-remaining:
     description: Days until the TLS certificate expires (empty unless min-cert-days is set on an https URL)
     value: ${{ steps.check.outputs.cert-days-remaining }}
+  cert-error:
+    description: TLS certificate lookup failure for the final URL (empty unless min-cert-days is set and the lookup failed; status/hash outputs are still set)
+    value: ${{ steps.check.outputs.cert-error }}
   final-url:
     description: Final URL after redirects
     value: ${{ steps.check.outputs.final-url }}

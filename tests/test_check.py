@@ -144,3 +144,56 @@ try:
 finally:
     urllib.request.urlopen = _real_urlopen
 print("ALL PASS gen422 (HTTPError truncated body keeps status)")
+
+# --- Gen423: cert lookup failure keeps status/hash; cert checked on final URL ---
+srv3 = HTTPServer(("127.0.0.1", 0), H); port3 = srv3.server_address[1]
+threading.Thread(target=srv3.serve_forever, daemon=True).start()
+base3 = f"http://127.0.0.1:{port3}"
+PAGE["body"] = b"<h1>Hello</h1>"
+plain_hash = check(base3 + "/")["hash"]
+def _boom(u, t): raise OSError("connect\nrefused")
+r = check(base3 + "/", 200, "Hello", min_cert_days=14, cert_days_fn=_boom)
+assert r["status"] == 200 and r["hash"] == plain_hash and not r["changed"], r
+assert r["cert_days"] is None and r["cert_error"] == "OSError: connect refused", r
+assert any("certificate check failed" in x for x in r["problems"]), r
+assert not any("expires in" in x or "not https" in x for x in r["problems"]), r
+# empty-message exception still named; min_cert_days=0 never calls lookup
+r = check(base3 + "/", min_cert_days=14, cert_days_fn=lambda u, t: (_ for _ in ()).throw(TimeoutError()))
+assert r["cert_error"] == "TimeoutError" and r["hash"] == plain_hash, r
+assert check(base3 + "/", min_cert_days=0, cert_days_fn=_boom)["cert_error"] == ""
+# final (post-redirect) URL is the cert target, incl. http->https upgrade
+class RedirResp(FakeResp):
+    def __init__(self, final): self.final = final
+    def geturl(self): return self.final
+    def read(self, n): return b"<h1>Hello</h1>"
+seen = []
+_real_urlopen = urllib.request.urlopen
+try:
+    urllib.request.urlopen = lambda req, timeout=0: RedirResp("https://final.test/pricing")
+    r = check("http://orig.test/", 200, "Hello", min_cert_days=14,
+              cert_days_fn=lambda u, t: seen.append(u) or 90)
+    assert seen == ["https://final.test/pricing"] and r["cert_days"] == 90 and not r["problems"], r
+    # https->http downgrade: real lookup returns None for final http URL
+    urllib.request.urlopen = lambda req, timeout=0: RedirResp("http://final.test/")
+    r = check("https://orig.test/", 200, "Hello", min_cert_days=14)
+    assert any("final URL is not https" in x for x in r["problems"]), r
+finally:
+    urllib.request.urlopen = _real_urlopen
+# main(): cert failure -> exit 1 but GITHUB_OUTPUT/summary keep status+hash
+_real_cert = checkmod.cert_days_remaining
+try:
+    checkmod.cert_days_remaining = _boom
+    with tempfile.TemporaryDirectory() as td:
+        out, summ = os.path.join(td, "out"), os.path.join(td, "summ")
+        os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"] = out, summ
+        sys.argv = ["check.py", "--url", base3 + "/", "--min-cert-days", "14"]
+        assert main() == 1
+        o, s = open(out).read(), open(summ).read()
+        assert "status=200" in o and f"hash={plain_hash}" in o, o
+        assert "cert-days-remaining=\n" in o and "cert-error=OSError: connect refused" in o, o
+        assert "TLS certificate check failed: OSError: connect refused" in s and plain_hash in s, s
+        del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
+finally:
+    checkmod.cert_days_remaining = _real_cert
+srv3.shutdown()
+print("ALL PASS gen423 (cert guard + final-host cert check)")

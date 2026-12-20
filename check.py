@@ -63,14 +63,27 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
     changed = bool(baseline_hash) and digest != baseline_hash.strip().lower()
     if changed:
         problems.append(f"content changed: hash {digest} != baseline {baseline_hash}")
-    cert_days = None
+    cert_days, cert_error = None, ""
     if min_cert_days > 0:
-        cert_days = cert_days_fn(url, timeout)
-        if cert_days is None:
-            problems.append("min-cert-days set but URL is not https")
-        elif cert_days < min_cert_days:
-            problems.append(f"TLS certificate expires in {cert_days} days (< {min_cert_days})")
-    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "cert_days": cert_days, "problems": problems}
+        # Check the final (post-redirect) URL: that host serves the content
+        # hashed above. This also handles http->https upgrades (checkable)
+        # and https->http downgrades (flagged as not https). Intermediate
+        # redirect hops' certs are not checked (documented limitation).
+        # A lookup failure (DNS/connect/TLS/parse) must not discard the
+        # status/hash already obtained: record it as its own problem so
+        # the run still fails closed (exit 1) with outputs intact.
+        try:
+            cert_days = cert_days_fn(final, timeout)
+        except Exception as e:
+            cert_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            cert_error = " ".join(cert_error.split())  # one line: safe for GITHUB_OUTPUT
+            problems.append(f"TLS certificate check failed for {final}: {cert_error}")
+        else:
+            if cert_days is None:
+                problems.append("min-cert-days set but final URL is not https")
+            elif cert_days < min_cert_days:
+                problems.append(f"TLS certificate expires in {cert_days} days (< {min_cert_days})")
+    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "cert_days": cert_days, "cert_error": cert_error, "problems": problems}
 
 def main():
     p = argparse.ArgumentParser()
@@ -84,19 +97,23 @@ def main():
                    help="regex removed before hashing, e.g. a timestamp; repeatable")
     a = p.parse_args()
     try:
-        r = check(a.url, a.expected_status, a.expected_text, a.baseline_hash, a.ignore_pattern, min_cert_days=a.min_cert_days)
+        r = check(a.url, a.expected_status, a.expected_text, a.baseline_hash, a.ignore_pattern, min_cert_days=a.min_cert_days, cert_days_fn=cert_days_remaining)
     except Exception as e:
         print(f"::error::sitewatch: request failed: {e}")
         return 1
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
-            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\n")
+            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\ncert-error={r['cert_error']}\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
-            f.write(f"### SiteWatch\n\n- URL: {a.url}\n- Status: {r['status']}\n- Content hash: `{r['hash']}`\n- Changed vs baseline: {r['changed']}\n")
-    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']} cert_days={r['cert_days']}")
+            f.write(f"### SiteWatch\n\n- URL: {a.url}\n- Final URL: {r['final_url']}\n- Status: {r['status']}\n- Content hash: `{r['hash']}`\n- Changed vs baseline: {r['changed']}\n")
+            if r["cert_days"] is not None:
+                f.write(f"- TLS certificate days remaining: {r['cert_days']}\n")
+            if r["cert_error"]:
+                f.write(f"- TLS certificate check failed: {r['cert_error']}\n")
+    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']} cert_days={r['cert_days']} cert_error={r['cert_error']!r}")
     for prob in r["problems"]:
         print(f"::error::sitewatch: {prob}")
     return 1 if r["problems"] else 0
