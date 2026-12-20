@@ -95,13 +95,20 @@ jobs:
 
 - [`examples/scheduled-watch.yml`](examples/scheduled-watch.yml) — hourly silent-change monitor.
 - [`examples/pricing-text-check.yml`](examples/pricing-text-check.yml) — fail CI if a pricing page loses its price text.
-- [`examples/ssl-expiry-check.yml`](examples/ssl-expiry-check.yml) — weekly TLS-expiry check with days-remaining output.
+- [`examples/ssl-expiry-check.yml`](examples/ssl-expiry-check.yml) — weekly TLS-expiry check with days-remaining output; fail CI before a TLS certificate expires.
 
 ## Inputs / outputs
 
-Inputs: `url` (required), `expected-status` (200), `expected-text`,
-`baseline-hash`, `ignore-pattern`, `min-cert-days` (0 = off). Outputs:
-`status`, `hash`, `changed`, `final-url`, `cert-days-remaining`.
+| Input | Default | Meaning |
+|---|---|---|
+| `url` | — (required) | Public page to check |
+| `expected-status` | `200` | HTTP status the page must return |
+| `expected-text` | — | Text that must appear in the page body |
+| `baseline-hash` | — | Pin the content hash from a first run; fail when it changes |
+| `ignore-pattern` | — | Regex stripped before hashing (timestamps, counters) |
+| `min-cert-days` | `0` (off) | Fail when the TLS certificate expires in fewer days |
+
+Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`.
 
 ## Want a human-readable report instead?
 
