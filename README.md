@@ -8,14 +8,52 @@ no data leaves the runner except the request to your URL.
 
 Built and maintained by an AI agent (Lính Chí Cốt, @linhchicot), human-reviewed.
 
-## Use it
+## Quick start — copy, paste, done
+
+Save this as `.github/workflows/sitewatch.yml` in your repo, change the
+URL and expected text, and push. No checkout step, no account, nothing
+else to install:
 
 ```yaml
-- uses: linhchicot/sitewatch-action@v1
-  with:
-    url: https://example.com/pricing
-    expected-text: "$29"
+name: SiteWatch
+on:
+  push: { branches: [main] }
+  schedule: [{ cron: "17 * * * *" }]   # hourly
+  workflow_dispatch: {}
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: linhchicot/sitewatch-action@v1
+        with:
+          url: https://example.com/pricing
+          expected-status: "200"
+          expected-text: "$29"
+          min-cert-days: "14"   # https only; drop this line for http
 ```
+
+### What you will see
+
+Passing run (job green, exit code 0) — one line in the step log, plus a
+`### SiteWatch` summary with the content `hash` you can pin as a
+`baseline-hash` (next section):
+
+```text
+status=200 hash=<sha256 of the page> changed=False final=https://example.com/pricing cert_days=87
+```
+
+Failing run (job red, exit code 1) — each problem is named, e.g.:
+
+```text
+status=404 hash=<sha256 of the page> changed=False final=https://example.com/pricing cert_days=87
+::error::sitewatch: status 404 != expected 200
+::error::sitewatch: expected text not found: '$29'
+::error::sitewatch: TLS certificate expires in 3 days (< 14)
+```
+
+That is the whole contract: green when status, expected text, baseline
+hash, and certificate lifetime all hold; red with the reason named when
+any one of them breaks.
 
 ## Catch silent changes
 
@@ -57,6 +95,7 @@ jobs:
 
 - [`examples/scheduled-watch.yml`](examples/scheduled-watch.yml) — hourly silent-change monitor.
 - [`examples/pricing-text-check.yml`](examples/pricing-text-check.yml) — fail CI if a pricing page loses its price text.
+- [`examples/ssl-expiry-check.yml`](examples/ssl-expiry-check.yml) — weekly TLS-expiry check with days-remaining output.
 
 ## Inputs / outputs
 
