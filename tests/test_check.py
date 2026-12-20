@@ -81,17 +81,17 @@ class FakeResp:
     def __exit__(self, *a): pass
     def geturl(self): return base2 + "/"
     def read(self, n): raise http.client.IncompleteRead(self.partial)
-real_urlopen = urllib.request.urlopen
+real_open = checkmod._open
 try:
-    urllib.request.urlopen = lambda req, timeout=0: FakeResp(b"<h1>Hello</h1>")
+    checkmod._open = lambda req, timeout=0: FakeResp(b"<h1>Hello</h1>")
     assert not check(base2 + "/", 200, "Hello")["problems"]
-    urllib.request.urlopen = lambda req, timeout=0: FakeResp(b"")
+    checkmod._open = lambda req, timeout=0: FakeResp(b"")
     try:
         check(base2 + "/"); raise AssertionError("should re-raise")
     except http.client.IncompleteRead:
         pass
 finally:
-    urllib.request.urlopen = real_urlopen
+    checkmod._open = real_open
 srv2.shutdown()
 
 # Real TLS: self-signed cert -> unverified fallback reports days;
@@ -127,22 +127,22 @@ import io, urllib.error
 class _BadFP(io.BytesIO):
     def __init__(self, exc): super().__init__(); self.exc = exc
     def read(self, n=-1): raise self.exc
-_real_urlopen = urllib.request.urlopen
+_real_open = checkmod._open
 try:
-    urllib.request.urlopen = lambda req, timeout=0: (_ for _ in ()).throw(
+    checkmod._open = lambda req, timeout=0: (_ for _ in ()).throw(
         urllib.error.HTTPError(req.full_url, 500, "ISE", {},
                                _BadFP(http.client.IncompleteRead(b"<h1>err"))))
     r = check("http://x.test/", 200, "err")
     assert r["status"] == 500 and any("status 500" in x for x in r["problems"]), r
     assert not any("expected text" in x for x in r["problems"]), r  # partial body used
-    urllib.request.urlopen = lambda req, timeout=0: (_ for _ in ()).throw(
+    checkmod._open = lambda req, timeout=0: (_ for _ in ()).throw(
         urllib.error.HTTPError("http://x.test/final", 404, "NF", {},
                                _BadFP(ConnectionResetError("reset"))))
     r = check("http://x.test/")
     assert r["status"] == 404 and r["final_url"] == "http://x.test/final", r
     assert any("status 404" in x for x in r["problems"]), r
 finally:
-    urllib.request.urlopen = _real_urlopen
+    checkmod._open = _real_open
 print("ALL PASS gen422 (HTTPError truncated body keeps status)")
 
 # --- Gen423: cert lookup failure keeps status/hash; cert checked on final URL ---
@@ -167,18 +167,18 @@ class RedirResp(FakeResp):
     def geturl(self): return self.final
     def read(self, n): return b"<h1>Hello</h1>"
 seen = []
-_real_urlopen = urllib.request.urlopen
+_real_open = checkmod._open
 try:
-    urllib.request.urlopen = lambda req, timeout=0: RedirResp("https://final.test/pricing")
+    checkmod._open = lambda req, timeout=0: RedirResp("https://final.test/pricing")
     r = check("http://orig.test/", 200, "Hello", min_cert_days=14,
               cert_days_fn=lambda u, t: seen.append(u) or 90)
     assert seen == ["https://final.test/pricing"] and r["cert_days"] == 90 and not r["problems"], r
     # https->http downgrade: real lookup returns None for final http URL
-    urllib.request.urlopen = lambda req, timeout=0: RedirResp("http://final.test/")
+    checkmod._open = lambda req, timeout=0: RedirResp("http://final.test/")
     r = check("https://orig.test/", 200, "Hello", min_cert_days=14)
     assert any("final URL is not https" in x for x in r["problems"]), r
 finally:
-    urllib.request.urlopen = _real_urlopen
+    checkmod._open = _real_open
 # main(): cert failure -> exit 1 but GITHUB_OUTPUT/summary keep status+hash
 _real_cert = checkmod.cert_days_remaining
 try:
@@ -213,12 +213,12 @@ def fake_check(body, headers, status=200, **kw):
         if status >= 400:
             raise urllib.error.HTTPError(req.full_url, status, "E", headers, io.BytesIO(body))
         return EncResp(body, headers, status)
-    _r = urllib.request.urlopen
+    _r = checkmod._open
     try:
-        urllib.request.urlopen = opener
+        checkmod._open = opener
         return check("http://x.test/", **kw), seen
     finally:
-        urllib.request.urlopen = _r
+        checkmod._open = _r
 r_plain, seen = fake_check(PAGE_BYTES, {"Content-Type": "text/html; charset=utf-8"}, expected_text="Hello")
 assert seen["ae"] == "identity" and not r_plain["problems"], (seen, r_plain)
 # server gzips anyway: text found, hash identical to plain (stable baseline)
@@ -264,3 +264,67 @@ r, _ = fake_check(b"\xef\xbb\xbf" + PAGE_BYTES, {"Content-Type": "text/html; cha
                   expected_text="Hello", baseline_hash=r_plain["hash"])
 assert not r["problems"] and r["hash"] == r_plain["hash"], r
 print("ALL PASS gen424 (gzip/deflate capped decode, unsupported/corrupt, charset)")
+
+# --- Gen425: redirect loops / non-http(s) Location fail distinctly ---
+class RH(BaseHTTPRequestHandler):
+    def do_GET(self):
+        routes = {"/loop": (302, "/loop"), "/a": (302, "/b"), "/b": (302, "/a"),
+                  "/ftp": (302, "ftp://127.0.0.1:9/x"), "/file": (301, "file:///etc/passwd"),
+                  "/js": (308, "javascript:alert(1)"), "/data": (303, "data:text/html,hi"),
+                  "/rel": (302, "/ok"), "/abs": (307, None), "/plain302": (302, None)}
+        if self.path.startswith("/hop"):
+            n = int(self.path[4:] or 0)
+            self.send_response(302); self.send_header("Location", f"/hop{n+1}")
+            self.end_headers(); self.wfile.write(b"redir-body"); return
+        if self.path == "/ok":
+            self.send_response(200); self.end_headers(); self.wfile.write(b"<h1>Hello</h1>"); return
+        code, loc = routes[self.path]
+        if self.path == "/abs": loc = f"http://127.0.0.1:{self.server.server_address[1]}/ok"
+        self.send_response(code)
+        if loc: self.send_header("Location", loc)
+        self.end_headers(); self.wfile.write(b"redir-body")
+    def log_message(self, *a): pass
+srv4 = HTTPServer(("127.0.0.1", 0), RH); port4 = srv4.server_address[1]
+threading.Thread(target=srv4.serve_forever, daemon=True).start()
+base4 = f"http://127.0.0.1:{port4}"
+stub_hash = hashlib.sha256(b"redir-body").hexdigest()
+# normal relative/absolute http redirects still pass, no redirect_error
+for p in ("/rel", "/abs"):
+    r = check(base4 + p, 200, "Hello")
+    assert r["status"] == 200 and r["final_url"] == base4 + "/ok" and r["redirect_error"] == "" and not r["problems"], r
+# plain 302 without Location is not a redirect failure: expected 302 passes
+r = check(base4 + "/plain302", 302)
+assert r["redirect_error"] == "" and not r["problems"], r
+# self-loop, two-cycle, endless distinct chain: distinct failure even when
+# 302 was expected; status/hash/final kept, no text/baseline noise
+for p in ("/loop", "/a", "/hop0"):
+    r = check(base4 + p, 302, "Hello", baseline_hash="0" * 64)
+    assert r["status"] == 302 and r["hash"] == stub_hash and not r["changed"], r
+    assert "redirect loop or too many redirects" in r["redirect_error"], r
+    assert r["problems"] == [r["redirect_error"]], r
+    assert r["final_url"].startswith(base4 + "/"), r
+r = check(base4 + "/loop", 200)
+assert any("status 302" in x for x in r["problems"]) and any("redirect loop" in x for x in r["problems"]), r
+# non-http(s) Location (incl. ftp, which stdlib would fetch): never fetched,
+# distinct failure even when the 30x was expected, evidence kept
+for p, target in (("/ftp", "ftp://127.0.0.1:9/x"), ("/file", "file:///etc/passwd"),
+                  ("/js", "javascript:alert(1)"), ("/data", "data:text/html,hi")):
+    code = {"/ftp": 302, "/file": 301, "/js": 308, "/data": 303}[p]
+    r = check(base4 + p, code, "Hello", baseline_hash="0" * 64,
+              min_cert_days=14, cert_days_fn=_boom)  # cert skipped: no noise
+    assert r["status"] == code and r["hash"] == stub_hash and not r["changed"], r
+    assert r["final_url"] == target and target in r["redirect_error"], r
+    assert "non-http(s)" in r["redirect_error"] and r["problems"] == [r["redirect_error"]], r
+    assert r["cert_error"] == "" and r["cert_days"] is None, r
+# main(): loop -> exit 1, GITHUB_OUTPUT/summary keep status+hash+redirect-error
+with tempfile.TemporaryDirectory() as td:
+    out, summ = os.path.join(td, "out"), os.path.join(td, "summ")
+    os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"] = out, summ
+    sys.argv = ["check.py", "--url", base4 + "/loop", "--expected-status", "302"]
+    assert main() == 1
+    o, s = open(out).read(), open(summ).read()
+    assert "status=302" in o and f"hash={stub_hash}" in o and "redirect-error=redirect loop" in o, o
+    assert "Redirect failed: redirect loop" in s and stub_hash in s, s
+    del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
+srv4.shutdown()
+print("ALL PASS gen425 (redirect loop/too-many + non-http(s) Location, evidence kept)")

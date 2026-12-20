@@ -114,10 +114,32 @@ def cert_days_remaining(url, timeout=20):
     expires = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
     return (expires - datetime.now(timezone.utc)).days
 
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow only http(s) redirects. Stdlib also follows ftp://, so a
+    Location: ftp://... would actually be fetched (and its failure would
+    discard the 30x evidence); reject every non-http(s) scheme up front
+    as an HTTPError carrying the redirect response, so check() can fail
+    distinctly while keeping status/body/final-url. Relative Locations
+    (no scheme) pass through to stdlib handling, as do loop limits."""
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = _header(headers, "Location") or _header(headers, "URI")
+        scheme = urlparse(location.strip()).scheme.lower() if location else ""
+        if scheme and scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                location, code,
+                f"Redirection to non-http(s) url '{location}' is not allowed",
+                headers, fp)
+        return super().http_error_302(req, fp, code, msg, headers)
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+def _open(req, timeout):
+    return urllib.request.build_opener(_RedirectHandler()).open(req, timeout=timeout)
+
 def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_patterns=(), timeout=20, min_cert_days=0, cert_days_fn=cert_days_remaining):
     req = urllib.request.Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "sitewatch-action/1.0 (+https://csv.mybug.dev/sitewatch.html)"})
+    redirect_error = ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout=timeout) as r:
             status, final, headers = r.status, r.geturl(), getattr(r, "headers", None)
             try:
                 body = r.read(MAX_BODY)
@@ -127,27 +149,47 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
                     raise
     except urllib.error.HTTPError as e:
         status, final, headers = e.code, e.geturl() or url, getattr(e, "headers", None)
+        # Redirect failures arrive as HTTPError with the 30x response
+        # attached: name them distinctly (they must fail even when the
+        # user expected that 30x status) without dropping the evidence.
+        msg = " ".join(str(getattr(e, "msg", "") or "").split())  # one line
+        if "infinite loop" in msg:  # stdlib loop / max-redirections limit
+            redirect_error = f"redirect loop or too many redirects (last status {status} at {final})"
+        elif "Redirection" in msg and "is not allowed" in msg:
+            redirect_error = msg
         try:
             body = e.read(MAX_BODY)
         except Exception as read_err:  # truncated error body: status is the signal, keep it
             body = getattr(read_err, "partial", b"") or b""
+    if not redirect_error and urlparse(final).scheme.lower() not in ("http", "https"):
+        # Belt-and-braces: a non-http(s) final URL (however reached) is
+        # never a passing site check, even with the expected status.
+        redirect_error = f"redirected to non-http(s) url '{final}'"
     body, encoding_error = decode_content(body, headers)
     text = decode_text(body, headers)
     digest = hashlib.sha256(normalize_text(text, ignore_patterns).encode()).hexdigest()
     problems = []
     if status != expected_status:
         problems.append(f"status {status} != expected {expected_status}")
+    if redirect_error:
+        # Always a failure, even if status matches expected_status; the
+        # body is a redirect stub, so text/baseline checks on it would
+        # only add misleading problems (hash is still reported).
+        problems.append(redirect_error)
     if encoding_error:
         # Status is still reported; text/hash of undecodable bytes would only
         # add misleading problems, so the encoding failure stands alone.
         problems.append(encoding_error)
-    elif expected_text and expected_text not in text:
+    elif expected_text and not redirect_error and expected_text not in text:
         problems.append(f"expected text not found: {expected_text!r}")
-    changed = not encoding_error and bool(baseline_hash) and digest != baseline_hash.strip().lower()
+    changed = not encoding_error and not redirect_error and bool(baseline_hash) and digest != baseline_hash.strip().lower()
     if changed:
         problems.append(f"content changed: hash {digest} != baseline {baseline_hash}")
     cert_days, cert_error = None, ""
-    if min_cert_days > 0:
+    # Skip cert only when a redirect failure left a non-https final URL
+    # (that failure already stands; "not https" would be duplicate noise).
+    # A loop ending on https still gets its cert checked.
+    if min_cert_days > 0 and not (redirect_error and urlparse(final).scheme.lower() != "https"):
         # Check the final (post-redirect) URL: that host serves the content
         # hashed above. This also handles http->https upgrades (checkable)
         # and https->http downgrades (flagged as not https). Intermediate
@@ -166,7 +208,7 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
                 problems.append("min-cert-days set but final URL is not https")
             elif cert_days < min_cert_days:
                 problems.append(f"TLS certificate expires in {cert_days} days (< {min_cert_days})")
-    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "cert_days": cert_days, "cert_error": cert_error, "problems": problems}
+    return {"status": status, "hash": digest, "changed": changed, "final_url": final, "cert_days": cert_days, "cert_error": cert_error, "redirect_error": redirect_error, "problems": problems}
 
 def main():
     p = argparse.ArgumentParser()
@@ -187,7 +229,7 @@ def main():
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
-            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\ncert-error={r['cert_error']}\n")
+            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\ncert-error={r['cert_error']}\nredirect-error={r['redirect_error']}\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
@@ -196,7 +238,9 @@ def main():
                 f.write(f"- TLS certificate days remaining: {r['cert_days']}\n")
             if r["cert_error"]:
                 f.write(f"- TLS certificate check failed: {r['cert_error']}\n")
-    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']} cert_days={r['cert_days']} cert_error={r['cert_error']!r}")
+            if r["redirect_error"]:
+                f.write(f"- Redirect failed: {r['redirect_error']}\n")
+    print(f"status={r['status']} hash={r['hash']} changed={r['changed']} final={r['final_url']} cert_days={r['cert_days']} cert_error={r['cert_error']!r} redirect_error={r['redirect_error']!r}")
     for prob in r["problems"]:
         print(f"::error::sitewatch: {prob}")
     return 1 if r["problems"] else 0

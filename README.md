@@ -108,9 +108,12 @@ jobs:
 | `ignore-pattern` | — | Regex stripped before hashing (timestamps, counters) |
 | `min-cert-days` | `0` (off) | Fail when the TLS certificate expires in fewer days |
 
-Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`.
+Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`, `redirect-error`.
 The certificate check runs against the final URL after redirects; if that lookup
 fails, the job still fails but `status`/`hash` are reported and `cert-error` says why.
+Redirect loops, too many redirects, and redirects to a non-http(s) `Location`
+(e.g. `ftp://`) likewise fail distinctly via `redirect-error`, with the last
+status, body hash, and final URL still reported.
 
 ## Want a human-readable report instead?
 

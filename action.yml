@@ -42,6 +42,9 @@ outputs:
   final-url:
     description: Final URL after redirects
     value: ${{ steps.check.outputs.final-url }}
+  redirect-error:
+    description: Redirect loop/too-many-redirects or non-http(s) Location failure (empty when redirects were fine; status/hash/final-url outputs are still set)
+    value: ${{ steps.check.outputs.redirect-error }}
 runs:
   using: composite
   steps:
