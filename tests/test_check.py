@@ -121,3 +121,26 @@ with tempfile.TemporaryDirectory() as td:
         del os.environ["SSL_CERT_FILE"]
     tls_srv.shutdown()
 print("ALL PASS gen265 (main+TLS+IncompleteRead edges)")
+
+# --- Gen422: HTTPError with truncated/unreadable body keeps the status ---
+import io, urllib.error
+class _BadFP(io.BytesIO):
+    def __init__(self, exc): super().__init__(); self.exc = exc
+    def read(self, n=-1): raise self.exc
+_real_urlopen = urllib.request.urlopen
+try:
+    urllib.request.urlopen = lambda req, timeout=0: (_ for _ in ()).throw(
+        urllib.error.HTTPError(req.full_url, 500, "ISE", {},
+                               _BadFP(http.client.IncompleteRead(b"<h1>err"))))
+    r = check("http://x.test/", 200, "err")
+    assert r["status"] == 500 and any("status 500" in x for x in r["problems"]), r
+    assert not any("expected text" in x for x in r["problems"]), r  # partial body used
+    urllib.request.urlopen = lambda req, timeout=0: (_ for _ in ()).throw(
+        urllib.error.HTTPError("http://x.test/final", 404, "NF", {},
+                               _BadFP(ConnectionResetError("reset"))))
+    r = check("http://x.test/")
+    assert r["status"] == 404 and r["final_url"] == "http://x.test/final", r
+    assert any("status 404" in x for x in r["problems"]), r
+finally:
+    urllib.request.urlopen = _real_urlopen
+print("ALL PASS gen422 (HTTPError truncated body keeps status)")

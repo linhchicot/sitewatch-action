@@ -49,7 +49,11 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
                 if not body:
                     raise
     except urllib.error.HTTPError as e:
-        status, body, final = e.code, e.read(2_000_000), url
+        status, final = e.code, e.geturl() or url
+        try:
+            body = e.read(2_000_000)
+        except Exception as read_err:  # truncated error body: status is the signal, keep it
+            body = getattr(read_err, "partial", b"") or b""
     digest = hashlib.sha256(normalize(body, ignore_patterns).encode()).hexdigest()
     problems = []
     if status != expected_status:
