@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as td:
     sys.argv = ["check.py", "--url", base2 + "/"]
     assert main() == 0  # no GITHUB_* env: stdout only
 
-# IncompleteRead: partial body is used; empty partial re-raises
+# IncompleteRead: partial body kept as evidence but fails distinctly (gen427)
 class FakeResp:
     status = 200
     def __init__(self, partial): self.partial = partial
@@ -84,12 +84,12 @@ class FakeResp:
 real_open = checkmod._open
 try:
     checkmod._open = lambda req, timeout=0: FakeResp(b"<h1>Hello</h1>")
-    assert not check(base2 + "/", 200, "Hello")["problems"]
+    r = check(base2 + "/", 200, "Hello")
+    assert r["status"] == 200 and "truncated" in r["fetch_error"], r
+    assert r["problems"] == [r["fetch_error"]] and r["hash"], r
     checkmod._open = lambda req, timeout=0: FakeResp(b"")
-    try:
-        check(base2 + "/"); raise AssertionError("should re-raise")
-    except http.client.IncompleteRead:
-        pass
+    r = check(base2 + "/")
+    assert r["status"] == 200 and "truncated" in r["fetch_error"], r
 finally:
     checkmod._open = real_open
 srv2.shutdown()
@@ -163,9 +163,11 @@ assert r["cert_error"] == "TimeoutError" and r["hash"] == plain_hash, r
 assert check(base3 + "/", min_cert_days=0, cert_days_fn=_boom)["cert_error"] == ""
 # final (post-redirect) URL is the cert target, incl. http->https upgrade
 class RedirResp(FakeResp):
-    def __init__(self, final): self.final = final
+    def __init__(self, final): self.final = final; self.done = False
     def geturl(self): return self.final
-    def read(self, n): return b"<h1>Hello</h1>"
+    def read(self, n):
+        if self.done: return b""
+        self.done = True; return b"<h1>Hello</h1>"
 seen = []
 _real_open = checkmod._open
 try:
@@ -204,8 +206,9 @@ from check import decode_content, decode_text, MAX_BODY
 PAGE_BYTES = b"<h1>Hello</h1>"
 class EncResp(FakeResp):
     def __init__(self, body, headers, status=200):
-        self.body, self.headers, self.status = body, headers, status
-    def read(self, n): return self.body[:n]
+        self.body, self.headers, self.status, self.off = body, headers, status, 0
+    def read(self, n):
+        chunk = self.body[self.off:self.off + n]; self.off += len(chunk); return chunk
 def fake_check(body, headers, status=200, **kw):
     seen = {}
     def opener(req, timeout=0):
@@ -236,9 +239,9 @@ assert (body, err) == (b"abcd", ""), (body, err)
 body, err = decode_content(gzip.compress(zlib.compress(PAGE_BYTES)),
                            {"Content-Encoding": "deflate, gzip"})
 assert (body, err) == (PAGE_BYTES, ""), (body, err)
-# zip bomb: decompression capped at MAX_BODY, no error, bounded output
+# zip bomb: decompression bounded at MAX_BODY and over-cap signalled (gen427)
 body, err = decode_content(gzip.compress(b"A" * (MAX_BODY * 3)), {"Content-Encoding": "gzip"})
-assert len(body) == MAX_BODY and err == "", (len(body), err)
+assert len(body) == MAX_BODY and "exceeds" in err, (len(body), err)
 # corrupt gzip + unsupported br: status kept, one clear problem, no text/hash noise
 for payload, enc, needle in ((b"not gzip at all", "gzip", "could not decode gzip"),
                              (gzip.compress(PAGE_BYTES)[:12], "gzip", "could not decode gzip"),
@@ -405,3 +408,95 @@ with tempfile.TemporaryDirectory() as td:
     del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
 srv5.shutdown()
 print("ALL PASS gen426 (invalid inputs fail distinctly pre-fetch, input-error output)")
+
+# --- Gen427: timeout/size audit — drip, oversize, DNS/connect distinct ---
+import socket, time
+from http.server import ThreadingHTTPServer
+# no-response failures classified distinctly, empty status/hash, one problem
+for reason, needle in (
+        (socket.gaierror(-2, "Name or service not known"), "DNS resolution failed for x.test"),
+        (TimeoutError("timed out"), "timed out after 20s connecting to x.test"),
+        (ConnectionRefusedError(111, "Connection refused"), "connection refused by x.test"),
+        (ssl.SSLCertVerificationError("certificate verify failed"), "TLS certificate verification failed"),
+        (ssl.SSLError("wrong version number"), "TLS error connecting")):
+    _r = checkmod._open
+    try:
+        checkmod._open = lambda req, timeout=0, e=reason: (_ for _ in ()).throw(
+            urllib.error.URLError(e))
+        r = check("https://x.test/", 200, "Hello", min_cert_days=14, cert_days_fn=_boom)
+    finally:
+        checkmod._open = _r
+    assert r["status"] == "" and r["hash"] == "" and not r["changed"], r
+    assert needle in r["fetch_error"] and r["problems"] == [r["fetch_error"]], r
+    assert r["cert_error"] == "" and "\n" not in r["fetch_error"], r
+# invalid timeout rejected pre-fetch
+for bad_timeout in (0, -1, "20", float("nan"), float("inf"), True):
+    try:
+        check("http://x.test/", timeout=bad_timeout); raise AssertionError(bad_timeout)
+    except ValueError as e:
+        assert str(e).startswith("invalid input: timeout"), e
+# oversized wire body fails even when prefix matches text+baseline; exactly cap passes
+cap_hash = hashlib.sha256(b"A" * MAX_BODY).hexdigest()
+r, _ = fake_check(b"A" * (MAX_BODY + 1), {}, expected_text="A", baseline_hash=cap_hash)
+assert r["status"] == 200 and r["hash"] == cap_hash and not r["changed"], r
+assert "exceeds" in r["fetch_error"] and r["problems"] == [r["fetch_error"]], r
+r, _ = fake_check(b"A" * MAX_BODY, {}, expected_text="A", baseline_hash=cap_hash)
+assert not r["problems"] and r["fetch_error"] == "", r
+# decompressed oversize likewise, via fetch_error
+r, _ = fake_check(gzip.compress(b"A" * (MAX_BODY + 1)), {"Content-Encoding": "gzip"},
+                  expected_text="A", baseline_hash=cap_hash)
+assert "decompressed body exceeds" in r["fetch_error"] and r["problems"] == [r["fetch_error"]], r
+# Content-Length shortfall (clean EOF) is truncation, not a pass
+r, _ = fake_check(b"hello", {"Content-Length": "100"}, expected_text="hello")
+assert "received 5 of 100" in r["fetch_error"] and r["problems"] == [r["fetch_error"]], r
+# mid-body timeout/reset: status+partial hash kept, no text/baseline noise
+class SeqResp(FakeResp):
+    def __init__(self, exc): self.exc, self.done = exc, False
+    def read(self, n):
+        if not self.done:
+            self.done = True; return b"<h1>Hello</h1>"
+        raise self.exc
+for exc, needle in ((socket.timeout("timed out"), "timed out after 20s reading response body"),
+                    (ConnectionResetError("reset by peer"), "failed reading response body")):
+    _r = checkmod._open
+    try:
+        checkmod._open = lambda req, timeout=0, e=exc: SeqResp(e)
+        r = check("http://x.test/", 200, "Hello", baseline_hash="0" * 64)
+    finally:
+        checkmod._open = _r
+    assert r["status"] == 200 and r["hash"] == r_plain["hash"] and not r["changed"], r
+    assert needle in r["fetch_error"] and r["problems"] == [r["fetch_error"]], r
+# real slow-drip + real truncation against a local server, total deadline
+class DH(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "100"); self.end_headers()
+        if self.path == "/trunc":
+            self.wfile.write(b"hello"); self.connection.close(); return
+        for _ in range(100):  # 1 byte / 0.3s: per-recv timeout alone = 30s
+            try:
+                self.wfile.write(b"x"); self.wfile.flush()
+            except Exception:
+                return
+            time.sleep(0.3)
+    def log_message(self, *a): pass
+srv6 = ThreadingHTTPServer(("127.0.0.1", 0), DH); srv6.daemon_threads = True
+threading.Thread(target=srv6.serve_forever, daemon=True).start()
+base6 = f"http://127.0.0.1:{srv6.server_address[1]}"
+t0 = time.monotonic(); r = check(base6 + "/drip", timeout=1); elapsed = time.monotonic() - t0
+assert elapsed < 2.5, elapsed  # deadline, not 100 drips
+assert r["status"] == 200 and "timed out after 1s reading" in r["fetch_error"], r
+r = check(base6 + "/trunc", timeout=5)
+assert r["status"] == 200 and "received 5 of 100" in r["fetch_error"], r
+srv6.shutdown()
+# main(): connection refused -> exit 1, fetch-error output, no fake status/hash
+with tempfile.TemporaryDirectory() as td:
+    out, summ = os.path.join(td, "out"), os.path.join(td, "summ")
+    os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"] = out, summ
+    sys.argv = ["check.py", "--url", "http://127.0.0.1:1/"]
+    assert main() == 1
+    o, s = open(out).read(), open(summ).read()
+    assert "status=\n" in o and "hash=\n" in o and "fetch-error=connection refused" in o, o
+    assert "Fetch failed: connection refused" in s, s
+    del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
+print("ALL PASS gen427 (drip deadline, oversize/truncated, DNS/connect/TLS distinct)")

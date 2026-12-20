@@ -108,7 +108,7 @@ jobs:
 | `ignore-pattern` | — | Regex stripped before hashing (timestamps, counters) |
 | `min-cert-days` | `0` (off) | Fail when the TLS certificate expires in fewer days |
 
-Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`, `redirect-error`, `input-error`.
+Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`, `redirect-error`, `fetch-error`, `input-error`.
 Malformed inputs (non-http(s) `url`, `expected-status` outside 100–599, a
 `baseline-hash` that is not 64 hex characters, negative `min-cert-days`, or an
 invalid `ignore-pattern` regex) fail before any request is made, with the
@@ -118,6 +118,10 @@ fails, the job still fails but `status`/`hash` are reported and `cert-error` say
 Redirect loops, too many redirects, and redirects to a non-http(s) `Location`
 (e.g. `ftp://`) likewise fail distinctly via `redirect-error`, with the last
 status, body hash, and final URL still reported.
+DNS/connect/TLS/timeout failures, slow-drip bodies (the 20s budget is a total
+deadline, not per-byte), bodies over the 2,000,000-byte cap (wire or
+decompressed), and truncated bodies likewise fail distinctly via `fetch-error`,
+with status/hash/final URL still reported when a response was received.
 
 ## Want a human-readable report instead?
 
