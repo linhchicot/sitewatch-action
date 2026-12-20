@@ -42,3 +42,82 @@ from check import cert_days_remaining
 assert cert_days_remaining("http://127.0.0.1/") is None
 srv.shutdown()
 print("ALL PASS (10 checks)")
+
+# --- Gen265: main(), real TLS cert paths, IncompleteRead, normalize edges ---
+import os, ssl, subprocess, tempfile, urllib.request, http.client
+import check as checkmod
+from check import main
+
+assert normalize(b"a\xffb   c\n d", []) == "a\ufffdb c d"
+srv2 = HTTPServer(("127.0.0.1", 0), H); port2 = srv2.server_address[1]
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+base2 = f"http://127.0.0.1:{port2}"
+PAGE["body"] = b"<h1>Hello</h1>"
+# baseline hash is case/whitespace-insensitive; expected 404 passes
+h = check(base2 + "/")["hash"]
+assert not check(base2 + "/", baseline_hash="  " + h.upper())["changed"]
+assert not check(base2 + "/missing", 404)["problems"]
+
+with tempfile.TemporaryDirectory() as td:
+    out, summ = os.path.join(td, "out"), os.path.join(td, "summ")
+    os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"] = out, summ
+    sys.argv = ["check.py", "--url", base2 + "/", "--expected-text", "Hello"]
+    assert main() == 0
+    assert f"hash={h}" in open(out).read() and "changed=false" in open(out).read()
+    assert "### SiteWatch" in open(summ).read()
+    sys.argv = ["check.py", "--url", base2 + "/missing"]
+    assert main() == 1  # problems -> 1
+    sys.argv = ["check.py", "--url", "http://127.0.0.1:1/"]
+    assert main() == 1  # request failure -> 1, no traceback
+    del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
+    sys.argv = ["check.py", "--url", base2 + "/"]
+    assert main() == 0  # no GITHUB_* env: stdout only
+
+# IncompleteRead: partial body is used; empty partial re-raises
+class FakeResp:
+    status = 200
+    def __init__(self, partial): self.partial = partial
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def geturl(self): return base2 + "/"
+    def read(self, n): raise http.client.IncompleteRead(self.partial)
+real_urlopen = urllib.request.urlopen
+try:
+    urllib.request.urlopen = lambda req, timeout=0: FakeResp(b"<h1>Hello</h1>")
+    assert not check(base2 + "/", 200, "Hello")["problems"]
+    urllib.request.urlopen = lambda req, timeout=0: FakeResp(b"")
+    try:
+        check(base2 + "/"); raise AssertionError("should re-raise")
+    except http.client.IncompleteRead:
+        pass
+finally:
+    urllib.request.urlopen = real_urlopen
+srv2.shutdown()
+
+# Real TLS: self-signed cert -> unverified fallback reports days;
+# with SSL_CERT_FILE trusting it, verified path (fallback disabled) works.
+with tempfile.TemporaryDirectory() as td:
+    key, cert = os.path.join(td, "k.pem"), os.path.join(td, "c.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", key, "-out", cert, "-days", "365", "-nodes",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1"],
+                   capture_output=True, check=True)
+    tls_srv = HTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    tls_srv.socket = ctx.wrap_socket(tls_srv.socket, server_side=True)
+    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+    tls_url = f"https://127.0.0.1:{tls_srv.server_address[1]}/"
+    assert 363 <= cert_days_remaining(tls_url, timeout=5) <= 365
+    os.environ["SSL_CERT_FILE"] = cert
+    real_unverified = ssl._create_unverified_context
+    ssl._create_unverified_context = lambda: (_ for _ in ()).throw(
+        AssertionError("fallback must not run when cert verifies"))
+    try:
+        assert 363 <= cert_days_remaining(tls_url, timeout=5) <= 365
+    finally:
+        ssl._create_unverified_context = real_unverified
+        del os.environ["SSL_CERT_FILE"]
+    tls_srv.shutdown()
+print("ALL PASS gen265 (main+TLS+IncompleteRead edges)")
