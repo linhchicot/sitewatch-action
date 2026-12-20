@@ -45,6 +45,9 @@ outputs:
   redirect-error:
     description: Redirect loop/too-many-redirects or non-http(s) Location failure (empty when redirects were fine; status/hash/final-url outputs are still set)
     value: ${{ steps.check.outputs.redirect-error }}
+  input-error:
+    description: Invalid input configuration, e.g. non-http(s) url, malformed baseline-hash, negative min-cert-days or invalid ignore-pattern regex (empty when inputs were valid; no request is made)
+    value: ${{ steps.check.outputs.input-error }}
 runs:
   using: composite
   steps:

@@ -328,3 +328,80 @@ with tempfile.TemporaryDirectory() as td:
     del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
 srv4.shutdown()
 print("ALL PASS gen425 (redirect loop/too-many + non-http(s) Location, evidence kept)")
+
+# --- Gen426: invalid inputs fail distinctly, before any fetch ---
+srv5 = HTTPServer(("127.0.0.1", 0), H); port5 = srv5.server_address[1]
+threading.Thread(target=srv5.serve_forever, daemon=True).start()
+base5 = f"http://127.0.0.1:{port5}"
+PAGE["body"] = b"<h1>Hello</h1>"
+good_hash = check(base5 + "/")["hash"]
+# valid edges unchanged: padded/upper baseline, min-cert-days=0, status 599-range
+assert not check(base5 + "/", baseline_hash=" " + good_hash.upper() + " ",
+                 min_cert_days=0)["problems"]
+assert check(base5 + "/", ignore_patterns=[r"Hello"])["hash"] != good_hash
+INVALID = [
+    (dict(url=""), "url"), (dict(url="   "), "url"),
+    (dict(url="example.com"), "url"), (dict(url="//x.test/"), "url"),
+    (dict(url="file:///etc/passwd"), "url"), (dict(url="ftp://x.test/"), "url"),
+    (dict(url="data:text/html,hi"), "url"), (dict(url="javascript:alert(1)"), "url"),
+    (dict(url="http:///path"), "url"), (dict(url="https://"), "url"),
+    (dict(url="http://x.test:99999/"), "url"), (dict(url="http://x.test:abc/"), "url"),
+    (dict(url="http://[::1"), "url"), (dict(url=" http://x.test/ "), "url"),
+    (dict(url="http://x.test/a b"), "url"), (dict(url="http://x.test/\n"), "url"),
+    (dict(url=None), "url"),
+    (dict(url=base5 + "/", expected_status=0), "expected-status"),
+    (dict(url=base5 + "/", expected_status=99), "expected-status"),
+    (dict(url=base5 + "/", expected_status=600), "expected-status"),
+    (dict(url=base5 + "/", expected_status="200"), "expected-status"),
+    (dict(url=base5 + "/", expected_status=True), "expected-status"),
+    (dict(url=base5 + "/", baseline_hash="xyz"), "baseline-hash"),
+    (dict(url=base5 + "/", baseline_hash="a" * 63), "baseline-hash"),
+    (dict(url=base5 + "/", baseline_hash="g" * 64), "baseline-hash"),
+    (dict(url=base5 + "/", baseline_hash="   "), "baseline-hash"),
+    (dict(url=base5 + "/", min_cert_days=-1), "min-cert-days"),
+    (dict(url=base5 + "/", min_cert_days="14"), "min-cert-days"),
+    (dict(url=base5 + "/", ignore_patterns=["("]), "ignore-pattern"),
+    (dict(url=base5 + "/", ignore_patterns=["[a-"]), "ignore-pattern"),
+    (dict(url=base5 + "/", ignore_patterns=[""]), "ignore-pattern"),
+    (dict(url=base5 + "/", ignore_patterns="Hello"), "ignore-pattern"),
+]
+_real_open = checkmod._open
+try:
+    checkmod._open = lambda req, timeout=0: (_ for _ in ()).throw(
+        AssertionError("invalid input must not fetch"))
+    for kw, field in INVALID:
+        try:
+            check(**kw); raise AssertionError(f"should reject {kw}")
+        except ValueError as e:
+            assert str(e).startswith(f"invalid input: {field}"), (kw, e)
+            assert "\n" not in str(e), (kw, e)  # no output/log injection
+finally:
+    checkmod._open = _real_open
+# main(): invalid input -> exit 1, input-error output, no fake status/hash
+with tempfile.TemporaryDirectory() as td:
+    out, summ = os.path.join(td, "out"), os.path.join(td, "summ")
+    os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"] = out, summ
+    sys.argv = ["check.py", "--url", "file:///etc/passwd"]
+    assert main() == 1
+    o, s = open(out).read(), open(summ).read()
+    assert "input-error=invalid input: url" in o and "status=\n" in o and "hash=\n" in o, o
+    assert "Invalid input: invalid input: url" in s, s
+    sys.argv = ["check.py", "--url", base5 + "/", "--min-cert-days", "-3"]
+    assert main() == 1 and "input-error=invalid input: min-cert-days" in open(out).read()
+    sys.argv = ["check.py", "--url", base5 + "/", "--baseline-hash", "nope"]
+    assert main() == 1 and "input-error=invalid input: baseline-hash" in open(out).read()
+    sys.argv = ["check.py", "--url", base5 + "/", "--ignore-pattern", "("]
+    assert main() == 1 and "input-error=invalid input: ignore-pattern" in open(out).read()
+    # valid run emits empty input-error; non-integer CLI values exit 2 (argparse)
+    sys.argv = ["check.py", "--url", base5 + "/"]
+    assert main() == 0 and "input-error=\n" in open(out).read()
+    for argv in (["check.py", "--url", base5 + "/", "--expected-status", "abc"],
+                 ["check.py", "--url", base5 + "/", "--min-cert-days", "1.5"]):
+        sys.argv = argv
+        try:
+            main(); raise AssertionError(f"should exit 2: {argv}")
+        except SystemExit as e:
+            assert e.code == 2, (argv, e.code)
+    del os.environ["GITHUB_OUTPUT"], os.environ["GITHUB_STEP_SUMMARY"]
+srv5.shutdown()
+print("ALL PASS gen426 (invalid inputs fail distinctly pre-fetch, input-error output)")

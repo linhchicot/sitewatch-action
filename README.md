@@ -108,7 +108,11 @@ jobs:
 | `ignore-pattern` | — | Regex stripped before hashing (timestamps, counters) |
 | `min-cert-days` | `0` (off) | Fail when the TLS certificate expires in fewer days |
 
-Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`, `redirect-error`.
+Outputs: `status`, `hash`, `changed`, `final-url`, `cert-days-remaining`, `cert-error`, `redirect-error`, `input-error`.
+Malformed inputs (non-http(s) `url`, `expected-status` outside 100–599, a
+`baseline-hash` that is not 64 hex characters, negative `min-cert-days`, or an
+invalid `ignore-pattern` regex) fail before any request is made, with the
+reason in `input-error` — never as a misleading site failure.
 The certificate check runs against the final URL after redirects; if that lookup
 fails, the job still fails but `status`/`hash` are reported and `cert-error` says why.
 Redirect loops, too many redirects, and redirects to a non-http(s) `Location`

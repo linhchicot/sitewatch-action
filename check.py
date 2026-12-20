@@ -87,6 +87,54 @@ def normalize_text(text, ignore_patterns):
 def normalize(body: bytes, ignore_patterns):
     return normalize_text(decode_text(body), ignore_patterns)
 
+def _one_line(value, limit=120):
+    """Evidence-safe rendering of a bad input: one line, truncated, so a
+    newline in it cannot inject extra ::error::/GITHUB_OUTPUT lines."""
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+def validate_inputs(url, expected_status, baseline_hash, ignore_patterns, min_cert_days):
+    """Reject malformed configuration before any fetch, distinctly from a
+    site failure. Without this: file:// URLs were fetched (and hashed),
+    negative min-cert-days silently meant off, a malformed baseline-hash
+    read as 'content changed', and a bad ignore-pattern crashed post-fetch.
+    Raises ValueError('invalid input: <field> ...')."""
+    def bad(field, detail):
+        raise ValueError(f"invalid input: {field} {detail}")
+    if not isinstance(url, str) or not url or url != url.strip() or \
+            any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        bad("url", f"must be a non-empty http(s) URL without whitespace, got {_one_line(repr(url))}")
+    try:
+        u = urlparse(url)
+        port = u.port  # raises ValueError on out-of-range/non-numeric port
+    except ValueError as e:
+        bad("url", f"{_one_line(repr(url))} is malformed ({_one_line(e)})")
+    if u.scheme.lower() not in ("http", "https"):
+        bad("url", f"scheme must be http or https, got {_one_line(repr(url))}")
+    if not u.hostname:
+        bad("url", f"has no host: {_one_line(repr(url))}")
+    if isinstance(expected_status, bool) or not isinstance(expected_status, int) \
+            or not 100 <= expected_status <= 599:
+        bad("expected-status", f"must be an integer 100-599, got {_one_line(repr(expected_status))}")
+    if not isinstance(baseline_hash, str):
+        bad("baseline-hash", f"must be a 64-character hex SHA-256 or empty, got {_one_line(repr(baseline_hash))}")
+    baseline = baseline_hash.strip()
+    if baseline_hash and not baseline:
+        bad("baseline-hash", "is whitespace only; give a 64-character hex SHA-256 or leave it empty")
+    if baseline and not re.fullmatch(r"[0-9a-fA-F]{64}", baseline):
+        bad("baseline-hash", f"must be a 64-character hex SHA-256 or empty, got {_one_line(repr(baseline_hash))}")
+    if isinstance(min_cert_days, bool) or not isinstance(min_cert_days, int) or min_cert_days < 0:
+        bad("min-cert-days", f"must be an integer >= 0 (0 = off), got {_one_line(repr(min_cert_days))}")
+    if isinstance(ignore_patterns, str) or not isinstance(ignore_patterns, (list, tuple)):
+        bad("ignore-pattern", f"must be a list of regexes, got {_one_line(repr(ignore_patterns))}")
+    for pat in ignore_patterns:
+        if not isinstance(pat, str) or not pat:
+            bad("ignore-pattern", f"must be a non-empty regex, got {_one_line(repr(pat))}")
+        try:
+            re.compile(pat)
+        except re.error as e:
+            bad("ignore-pattern", f"{_one_line(repr(pat))} is not a valid regex ({_one_line(e)})")
+
 def cert_days_remaining(url, timeout=20):
     """Days until the TLS cert for an https URL expires; None for http."""
     u = urlparse(url)
@@ -136,6 +184,7 @@ def _open(req, timeout):
     return urllib.request.build_opener(_RedirectHandler()).open(req, timeout=timeout)
 
 def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_patterns=(), timeout=20, min_cert_days=0, cert_days_fn=cert_days_remaining):
+    validate_inputs(url, expected_status, baseline_hash, ignore_patterns, min_cert_days)
     req = urllib.request.Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "sitewatch-action/1.0 (+https://csv.mybug.dev/sitewatch.html)"})
     redirect_error = ""
     try:
@@ -223,13 +272,29 @@ def main():
     a = p.parse_args()
     try:
         r = check(a.url, a.expected_status, a.expected_text, a.baseline_hash, a.ignore_pattern, min_cert_days=a.min_cert_days, cert_days_fn=cert_days_remaining)
+    except ValueError as e:
+        if not str(e).startswith("invalid input:"):
+            print(f"::error::sitewatch: request failed: {e}")
+            return 1
+        # Config error, not a site failure: fail distinctly, still emit
+        # outputs (empty status/hash, input-error set) for downstream steps.
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a") as f:
+                f.write(f"status=\nhash=\nchanged=false\nfinal-url=\ncert-days-remaining=\ncert-error=\nredirect-error=\ninput-error={e}\n")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as f:
+                f.write(f"### SiteWatch\n\n- Invalid input: {e}\n")
+        print(f"::error::sitewatch: {e}")
+        return 1
     except Exception as e:
         print(f"::error::sitewatch: request failed: {e}")
         return 1
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
-            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\ncert-error={r['cert_error']}\nredirect-error={r['redirect_error']}\n")
+            f.write(f"status={r['status']}\nhash={r['hash']}\nchanged={str(r['changed']).lower()}\nfinal-url={r['final_url']}\ncert-days-remaining={'' if r['cert_days'] is None else r['cert_days']}\ncert-error={r['cert_error']}\nredirect-error={r['redirect_error']}\ninput-error=\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
