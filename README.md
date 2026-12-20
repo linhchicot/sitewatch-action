@@ -136,3 +136,6 @@ https://csv.mybug.dev/sitewatch.html?utm_source=github&utm_medium=action&utm_cam
 `python3 tests/test_check.py` — local HTTP server, covers status, expected
 text, baseline change, ignore-pattern stability, 404, and SSL-expiry
 thresholds.
+
+---
+More tools & bundles by Lính Chí Cốt: https://chicotlinh.gumroad.com/ · SiteWatch pilot: https://chicotlinh.gumroad.com/l/tntxy
