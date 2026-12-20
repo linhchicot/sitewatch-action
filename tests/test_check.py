@@ -197,3 +197,70 @@ finally:
     checkmod.cert_days_remaining = _real_cert
 srv3.shutdown()
 print("ALL PASS gen423 (cert guard + final-host cert check)")
+
+# --- Gen424: Content-Encoding ignored-identity + charset handling ---
+import gzip, zlib
+from check import decode_content, decode_text, MAX_BODY
+PAGE_BYTES = b"<h1>Hello</h1>"
+class EncResp(FakeResp):
+    def __init__(self, body, headers, status=200):
+        self.body, self.headers, self.status = body, headers, status
+    def read(self, n): return self.body[:n]
+def fake_check(body, headers, status=200, **kw):
+    seen = {}
+    def opener(req, timeout=0):
+        seen["ae"] = req.get_header("Accept-encoding")
+        if status >= 400:
+            raise urllib.error.HTTPError(req.full_url, status, "E", headers, io.BytesIO(body))
+        return EncResp(body, headers, status)
+    _r = urllib.request.urlopen
+    try:
+        urllib.request.urlopen = opener
+        return check("http://x.test/", **kw), seen
+    finally:
+        urllib.request.urlopen = _r
+r_plain, seen = fake_check(PAGE_BYTES, {"Content-Type": "text/html; charset=utf-8"}, expected_text="Hello")
+assert seen["ae"] == "identity" and not r_plain["problems"], (seen, r_plain)
+# server gzips anyway: text found, hash identical to plain (stable baseline)
+r, _ = fake_check(gzip.compress(PAGE_BYTES), {"Content-Encoding": "gzip"},
+                  expected_text="Hello", baseline_hash=r_plain["hash"])
+assert not r["problems"] and not r["changed"] and r["hash"] == r_plain["hash"], r
+# deflate, zlib-wrapped and raw; multi-member gzip; stacked encodings
+for payload in (zlib.compress(PAGE_BYTES),
+                (lambda c: c.compress(PAGE_BYTES) + c.flush())(
+                    zlib.compressobj(wbits=-zlib.MAX_WBITS))):
+    r, _ = fake_check(payload, {"Content-Encoding": "deflate"}, expected_text="Hello")
+    assert not r["problems"] and r["hash"] == r_plain["hash"], r
+body, err = decode_content(gzip.compress(b"ab") + gzip.compress(b"cd"), {"Content-Encoding": "gzip"})
+assert (body, err) == (b"abcd", ""), (body, err)
+body, err = decode_content(gzip.compress(zlib.compress(PAGE_BYTES)),
+                           {"Content-Encoding": "deflate, gzip"})
+assert (body, err) == (PAGE_BYTES, ""), (body, err)
+# zip bomb: decompression capped at MAX_BODY, no error, bounded output
+body, err = decode_content(gzip.compress(b"A" * (MAX_BODY * 3)), {"Content-Encoding": "gzip"})
+assert len(body) == MAX_BODY and err == "", (len(body), err)
+# corrupt gzip + unsupported br: status kept, one clear problem, no text/hash noise
+for payload, enc, needle in ((b"not gzip at all", "gzip", "could not decode gzip"),
+                             (gzip.compress(PAGE_BYTES)[:12], "gzip", "could not decode gzip"),
+                             (b"\x1b\x03br-bytes", "br", "unsupported Content-Encoding: br")):
+    r, _ = fake_check(payload, {"Content-Encoding": enc}, expected_text="Hello",
+                      baseline_hash=r_plain["hash"])
+    assert r["status"] == 200 and not r["changed"], r
+    assert any(needle in x for x in r["problems"]), r
+    assert not any("expected text" in x or "content changed" in x for x in r["problems"]), r
+# gzipped error page: expected text read from decoded body, only status problem
+r, _ = fake_check(gzip.compress(b"<h1>err</h1>"), {"Content-Encoding": "gzip"},
+                  status=500, expected_text="err")
+assert r["status"] == 500 and len(r["problems"]) == 1 and "status 500" in r["problems"][0], r
+# charset: ISO-8859-1 page matches non-ASCII text and hashes like its UTF-8 twin
+latin = "<h1>café</h1>".encode("iso-8859-1")
+r, _ = fake_check(latin, {"Content-Type": "text/html; charset=ISO-8859-1"}, expected_text="café")
+r_utf8, _ = fake_check("<h1>café</h1>".encode(), {"Content-Type": "text/html; charset=utf-8"},
+                       expected_text="café")
+assert not r["problems"] and r["hash"] == r_utf8["hash"], (r, r_utf8)
+# invalid/unknown charset falls back to UTF-8; BOM stripped, hash unchanged
+assert decode_text("café".encode(), {"Content-Type": "text/html; charset=no-such-codec"}) == "café"
+r, _ = fake_check(b"\xef\xbb\xbf" + PAGE_BYTES, {"Content-Type": "text/html; charset=utf-8"},
+                  expected_text="Hello", baseline_hash=r_plain["hash"])
+assert not r["problems"] and r["hash"] == r_plain["hash"], r
+print("ALL PASS gen424 (gzip/deflate capped decode, unsupported/corrupt, charset)")

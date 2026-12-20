@@ -1,14 +1,91 @@
 #!/usr/bin/env python3
 """Zero-dependency site check for GitHub Actions. Stdlib only."""
-import argparse, hashlib, os, re, socket, ssl, sys, urllib.request, urllib.error
+import argparse, codecs, hashlib, os, re, socket, ssl, sys, urllib.request, urllib.error, zlib
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-def normalize(body: bytes, ignore_patterns):
-    text = body.decode("utf-8", "replace")
+MAX_BODY = 2_000_000  # cap for both wire bytes read and decompressed bytes
+
+def _header(headers, name):
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+    except AttributeError:
+        value = None
+    if value is None and isinstance(headers, dict):  # plain dict: case-insensitive
+        value = next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+    return value or ""
+
+def _inflate(body, wbits):
+    """Decompress one stream, output capped at MAX_BODY. Returns (bytes, error).
+    A stream cut short only by the wire-read cap (len(body) >= MAX_BODY) or by
+    the output cap yields its partial output, mirroring truncated plain reads;
+    a complete-but-corrupt/truncated stream is an error."""
+    out, data = bytearray(), body
+    while data and len(out) < MAX_BODY:  # loop restarts for multi-member gzip
+        d = zlib.decompressobj(wbits)
+        try:
+            chunk = data
+            while chunk and len(out) < MAX_BODY:
+                out += d.decompress(chunk, MAX_BODY - len(out))
+                chunk = d.unconsumed_tail
+        except zlib.error as e:
+            if len(body) >= MAX_BODY and out:
+                return bytes(out), ""
+            return bytes(out), f"{type(e).__name__}: {e}"
+        if len(out) >= MAX_BODY:
+            break
+        if not d.eof:  # input exhausted mid-stream
+            if len(body) >= MAX_BODY and out:
+                return bytes(out), ""
+            return bytes(out), "truncated compressed body"
+        data = d.unused_data
+    return bytes(out), ""
+
+def decode_content(body, headers):
+    """Undo Content-Encoding despite our `Accept-Encoding: identity` request:
+    some servers/CDNs gzip anyway, and raw compressed bytes would break the
+    expected-text check and make the hash meaningless. Returns (body, error);
+    on error the caller fails closed with that reason instead of guessing."""
+    encodings = [e.strip().lower() for e in _header(headers, "Content-Encoding").split(",") if e.strip()]
+    for enc in reversed(encodings):  # listed in the order they were applied
+        if enc in ("identity", "none"):
+            continue
+        if enc in ("gzip", "x-gzip"):
+            body, err = _inflate(body, 31)
+        elif enc == "deflate":
+            raw = body
+            body, err = _inflate(raw, zlib.MAX_WBITS)
+            if err and not body:  # some servers send raw deflate, not zlib-wrapped
+                body, err = _inflate(raw, -zlib.MAX_WBITS)
+        else:  # e.g. br/zstd: stdlib cannot decode; never hash compressed bytes
+            return body, f"unsupported Content-Encoding: {enc}"
+        if err:
+            return body, f"could not decode {enc} body: {err}"
+    return body, ""
+
+def decode_text(body, headers=None):
+    """Decode using the Content-Type charset when it names a real codec,
+    else UTF-8. utf-8-sig also strips a BOM; plain UTF-8/ASCII is unchanged,
+    so existing baseline hashes stay valid."""
+    m = re.search(r'charset=["\']?([\w.:-]+)', _header(headers, "Content-Type"), re.I)
+    charset = m.group(1) if m else "utf-8"
+    try:
+        codecs.lookup(charset)
+    except (LookupError, ValueError):
+        charset = "utf-8"
+    if charset.lower().replace("_", "-") in ("utf-8", "utf8"):
+        charset = "utf-8-sig"
+    return body.decode(charset, "replace")
+
+def normalize_text(text, ignore_patterns):
     for pat in ignore_patterns:
         text = re.sub(pat, "", text)
     return re.sub(r"\s+", " ", text).strip()
+
+def normalize(body: bytes, ignore_patterns):
+    return normalize_text(decode_text(body), ignore_patterns)
 
 def cert_days_remaining(url, timeout=20):
     """Days until the TLS cert for an https URL expires; None for http."""
@@ -41,26 +118,32 @@ def check(url, expected_status=200, expected_text="", baseline_hash="", ignore_p
     req = urllib.request.Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "sitewatch-action/1.0 (+https://csv.mybug.dev/sitewatch.html)"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            status, final = r.status, r.geturl()
+            status, final, headers = r.status, r.geturl(), getattr(r, "headers", None)
             try:
-                body = r.read(2_000_000)
+                body = r.read(MAX_BODY)
             except Exception as e:  # IncompleteRead etc: use partial body if any
                 body = getattr(e, "partial", b"") or b""
                 if not body:
                     raise
     except urllib.error.HTTPError as e:
-        status, final = e.code, e.geturl() or url
+        status, final, headers = e.code, e.geturl() or url, getattr(e, "headers", None)
         try:
-            body = e.read(2_000_000)
+            body = e.read(MAX_BODY)
         except Exception as read_err:  # truncated error body: status is the signal, keep it
             body = getattr(read_err, "partial", b"") or b""
-    digest = hashlib.sha256(normalize(body, ignore_patterns).encode()).hexdigest()
+    body, encoding_error = decode_content(body, headers)
+    text = decode_text(body, headers)
+    digest = hashlib.sha256(normalize_text(text, ignore_patterns).encode()).hexdigest()
     problems = []
     if status != expected_status:
         problems.append(f"status {status} != expected {expected_status}")
-    if expected_text and expected_text not in body.decode("utf-8", "replace"):
+    if encoding_error:
+        # Status is still reported; text/hash of undecodable bytes would only
+        # add misleading problems, so the encoding failure stands alone.
+        problems.append(encoding_error)
+    elif expected_text and expected_text not in text:
         problems.append(f"expected text not found: {expected_text!r}")
-    changed = bool(baseline_hash) and digest != baseline_hash.strip().lower()
+    changed = not encoding_error and bool(baseline_hash) and digest != baseline_hash.strip().lower()
     if changed:
         problems.append(f"content changed: hash {digest} != baseline {baseline_hash}")
     cert_days, cert_error = None, ""
